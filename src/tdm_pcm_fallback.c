@@ -2,11 +2,19 @@
 /*
  * Bring-up fallback for the Lantiq VR9 TDM/PCM transport.
  *
- * OpenWrt's device tree for the FRITZ!Box 7362 SL has no node for the TDM
- * block, so nothing would bind the driver on a stock image. Only on that
- * machine, and only if no "lantiq,xrx200-tdm-pcm" node exists, this file
- * registers the platform device itself with the board facts below. The
- * proper path is a device tree node (docs/hardware.md, "Device tree").
+ * OpenWrt's device trees for the FRITZ!Box 7362 SL and 7490 have no node
+ * for the TDM block, so nothing would bind the driver on a stock image. Only
+ * on those machines, and only if no "lantiq,xrx200-tdm-pcm" node exists,
+ * this file registers the platform device itself with the board facts
+ * below. The proper path is a device tree node (docs/hardware.md, "Device
+ * tree").
+ *
+ * The 7490 uses the same block, interrupts, gate and pads as the 7362 SL
+ * ([CR 7490/A-0001] sections 4 and 7; the interrupts there are analysed for
+ * the vendor's headers, assumed for its driver). Its board also carries an
+ * FPGA in the PCM path: it drives the bus clock and frame sync once it is
+ * configured (openDECTcell's dect-fwload --fpga, observed on a 7490
+ * 2026-12-14). That happens outside this driver, before it is started.
  *
  * Board facts (docs/hardware.md): TDM block at 0x1F100000; receive
  * interrupt ICU 1 line 20, transmit ICU 1 line 19 (hardware numbers 60 and
@@ -25,7 +33,11 @@
 #include "tdm_pcm.h"
 #include "tdm_pcm_regs.h"
 
-#define TDM_FB_MACHINE		"avm,fritz7362sl"
+static const char *const tdm_fb_machines[] = {
+	"avm,fritz7362sl",
+	"avm,fritz7490",
+	"avm,fritz7490-micron",
+};
 #define TDM_FB_ICU_COMPAT	"lantiq,icu"
 #define TDM_FB_HWIRQ_RX		60
 #define TDM_FB_HWIRQ_TX		59
@@ -71,13 +83,21 @@ int tdm_pcm_fallback_init(void)
 		.size_data	= sizeof(tdm_fb_pdata),
 	};
 	struct device_node *np;
+	const char *machine = NULL;
+	unsigned int i;
 
 	np = of_find_compatible_node(NULL, NULL, "lantiq,xrx200-tdm-pcm");
 	if (np) {
 		of_node_put(np);
 		return 0;	/* described by the device tree */
 	}
-	if (!of_machine_is_compatible(TDM_FB_MACHINE))
+	for (i = 0; i < ARRAY_SIZE(tdm_fb_machines); i++) {
+		if (of_machine_is_compatible(tdm_fb_machines[i])) {
+			machine = tdm_fb_machines[i];
+			break;
+		}
+	}
+	if (!machine)
 		return 0;
 
 	np = of_find_compatible_node(NULL, NULL, TDM_FB_ICU_COMPAT);
@@ -101,7 +121,7 @@ int tdm_pcm_fallback_init(void)
 		return ret;
 	}
 	pr_info(TDM_PCM_DRV_NAME ": fallback device for %s registered\n",
-		TDM_FB_MACHINE);
+		machine);
 	return 0;
 }
 

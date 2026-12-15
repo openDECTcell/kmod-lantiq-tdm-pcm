@@ -10,6 +10,9 @@ it as **`/dev/tdm-pcm0`** with the interface of `kmod-lantiq-ssc-pcm`
 (`src/include/uapi/ssc_pcm.h`, uapi version 3, unchanged). Target:
 OpenWrt 25.12.x, Linux 6.12, `lantiq/xrx200`; developed on the FRITZ!Box
 7362 SL, whose DECT chip is the peer. Generic: nothing DECT-specific.
+Without a device tree node it registers itself on `avm,fritz7362sl` and
+`avm,fritz7490` or `avm,fritz7490-micron` (same block and pads; on the 7490 an FPGA drives
+the bus clock once openDECTcell has configured it; run there with openDECTcell 2026-12-14).
 
 Status (2026-11-01): receive and transmit work on the 7362 SL, frame
 aligned to FSC, **loss-free during NAND reads** (ubihealthd) on either
