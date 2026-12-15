@@ -44,8 +44,39 @@ messages still reach the console.
 (0: per-CPU timers only), `poll_us` (100), `poll_all_cpus` (1),
 `poll_fast_us` (0; with `use_irq`, the other CPUs' timer period),
 `tx_lead` (1), `tx_open_drain` (0), `dcl_code` (0 = detect), `rx_depth`
-(0 = from the buffer mode). The interrupt mode needs `pcm_cfg=0x4101`
+(0 = from the buffer mode), `align_start` (0; see below), `realign_us`
+(300), `align_trace` (0). The interrupt mode needs `pcm_cfg=0x4101`
 (one-frame buffer) and is not loss-free under NAND reads.
+
+## Channel alignment at start (`align_start`)
+The block starts when CFG and CH_EN are written, with no regard to FSC.
+Landing inside a frame starts the channels whose time slots are still to
+come one frame earlier than the rest, and with two-word buffers that stays
+for the run, both ways. **Observed on the 7490** (2026-12-14, 15 slots, an
+FPGA register channel spread over words 0-2): in 3 of 24 starts a word of
+the frame was one frame off its neighbours, at changing channel borders.
+The 7362 SL's measurement above (whole frames 0xFF/0x00) could not show it.
+A late read does the same at run time: when the two-word buffers overflow,
+channels already read keep a word their still full neighbours drop.
+
+`align_start=1` (polling mode only) starts the timers first, then, under
+the engine lock, enables the block, polls `RX_STAT` until channel 0 (the
+first time slot) gets a word, drops one receive word from each channel
+that had one before, and hands over to the engine at once, before anything
+can overflow. With it, a read gap of `realign_us` (300 µs, above the
+250 µs the buffers hold; 0: never) or a counted loss starts the channels
+over the same way. The kernel log and debugfs `stats` report the channels
+found (`rx_early`) and the restarts (`realigns`); `align_trace=1` records
+the status registers through each start in debugfs `align_trace`. Off by
+default: the 7362 SL runs as before.
+
+**Observed on the 7490** (2026-12-14, receive only): 19 of 20 starts
+aligned throughout; 60 s with `ubihealthd` running without a misaligned
+frame (at `realign_us=200`, which restarted ~33 times a second needlessly,
+hence 300). A restart can itself land a frame off (1 case); a check by
+content belongs to the user of the frames (openDECTcell's `-A`).
+**Transmit is not aligned**: `TX_STAT` reads 0xFFFFFFFF throughout on the
+VR9 and shows nothing; `tx_early` stays 0.
 
 ## debugfs (`/sys/kernel/debug/tdm-pcm/`)
 `stats`, `pins` (pin registers, PMU gate), `peek` (one register),

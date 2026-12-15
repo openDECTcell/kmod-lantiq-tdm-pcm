@@ -21,6 +21,16 @@
  *   tx=N          queue N test frames (alternately all 0xFF and all 0x00)
  *   txalt         keep the transmit queue filled with such frames
  *                 (pattern: P frames 0xFF, P frames 0x00; txalt=P, default 1)
+ *   txframe=W,W.. queue one frame made of these 16-bit words (hex, word 0
+ *                 first, most significant byte first on the wire); the
+ *                 words not given are the idle frame's
+ *   txrep=N       send that frame N times, each followed by 7 idle frames
+ *                 (default 1)
+ *   txat=SECS     send it SECS seconds after the engine starts (default 0)
+ *   txstream=W@SECS:HEX  SECS seconds after the engine starts, send the
+ *                 bytes HEX (wire order) in word W only, two per frame,
+ *                 back to back; every other word is the idle frame's. Up
+ *                 to 8 such options, at most 512 bytes each
  *   save=FILE     append every block (header + payload) to FILE
  *   stats=SECS    print the counters every SECS seconds while running
  *   wait=SECS     after the steps, keep the device open SECS seconds
@@ -149,6 +159,14 @@ int main(int argc, char **argv)
 	unsigned int slots = 0, fpb = 0, ndesc = 0, last = SSC_PCM_STEP_DMA;
 	unsigned int rx_secs = 0, dump = 0, tx_n = 0, stats_secs = 0, wait = 0;
 	int regs = 0, idle = -1, rc = 0, i, txalt = 0;
+	unsigned int txf_words = 0, txrep = 1, txat = 0, n_txs = 0;
+	struct txstream {
+		unsigned int word, at, len;
+		int sent;
+		unsigned char b[512];
+	} txs[8];
+	uint16_t txf[SSC_PCM_MAX_FRAME_BYTES / 2];
+	unsigned char idle_frame[SSC_PCM_MAX_FRAME_BYTES];
 	struct ssc_pcm_info info;
 	struct ssc_pcm_config cfg;
 	unsigned int s;
@@ -191,6 +209,68 @@ int main(int argc, char **argv)
 			tx_n = strtoul(a + 3, NULL, 0);
 		else if (!strncmp(a, "save=", 5))
 			save = a + 5;
+		else if (!strncmp(a, "txframe=", 8)) {
+			const char *q = a + 8;
+			char *e;
+
+			while (*q) {
+				unsigned long v = strtoul(q, &e, 16);
+
+				if (e == q || v > 0xffff ||
+				    txf_words >= SSC_PCM_MAX_FRAME_BYTES / 2 ||
+				    (*e && *e != ',')) {
+					fprintf(stderr, "txframe: hex words, comma separated\n");
+					return 1;
+				}
+				txf[txf_words++] = v;
+				q = *e ? e + 1 : e;
+			}
+		}
+		else if (!strncmp(a, "txstream=", 9)) {
+			struct txstream *t = &txs[n_txs];
+			const char *q = a + 9;
+			char *e;
+
+			if (n_txs >= 8) {
+				fprintf(stderr, "txstream: at most 8\n");
+				return 1;
+			}
+			memset(t, 0, sizeof(*t));
+			t->word = strtoul(q, &e, 0);
+			if (e == q || *e != '@') {
+				fprintf(stderr, "txstream: W@SECS:HEX\n");
+				return 1;
+			}
+			q = e + 1;
+			t->at = strtoul(q, &e, 0);
+			if (e == q || *e != ':') {
+				fprintf(stderr, "txstream: W@SECS:HEX\n");
+				return 1;
+			}
+			q = e + 1;
+			while (*q) {
+				unsigned int v;
+
+				if (t->len >= sizeof(t->b) || !q[1] ||
+				    sscanf(q, "%2x", &v) != 1 ||
+				    strspn(q, "0123456789abcdefABCDEF") < 2) {
+					fprintf(stderr, "txstream: hex bytes, at most %zu\n",
+						sizeof(t->b));
+					return 1;
+				}
+				t->b[t->len++] = (unsigned char)v;
+				q += 2;
+			}
+			if (!t->len) {
+				fprintf(stderr, "txstream: no bytes\n");
+				return 1;
+			}
+			n_txs++;
+		}
+		else if (!strncmp(a, "txrep=", 6))
+			txrep = strtoul(a + 6, NULL, 0);
+		else if (!strncmp(a, "txat=", 5))
+			txat = strtoul(a + 5, NULL, 0);
 		else if (!strcmp(a, "txalt"))
 			txalt = 1;
 		else if (!strncmp(a, "txalt=", 6))
@@ -231,6 +311,7 @@ int main(int argc, char **argv)
 	printf("config: slots=%u frames_per_block=%u n_desc=%u\n",
 	       cfg.slots, cfg.frames_per_block, cfg.n_desc);
 
+	memset(idle_frame, 0, sizeof(idle_frame));	/* the driver's default */
 	if (idle >= 0) {
 		struct ssc_pcm_tx_idle ti;
 
@@ -242,7 +323,9 @@ int main(int argc, char **argv)
 		}
 		if (ioctl(fd, SSC_PCM_IOC_TX_IDLE, &ti) < 0)
 			perror("TX_IDLE");
-		else if (idle_pat)
+		else
+			memcpy(idle_frame, ti.frame, sizeof(idle_frame));
+		if (idle_pat)
 			printf("idle frame: pattern %s\n", idle_pat);
 		else
 			printf("idle frame: all 0x%02x\n", idle);
@@ -275,6 +358,23 @@ int main(int argc, char **argv)
 		unsigned int f, b;
 		unsigned long alt_n = 0;
 		unsigned char *alt = calloc(64, fb);
+		int txf_sent = !txf_words;
+		unsigned int ts;
+
+		for (ts = 0; ts < n_txs; ts++)
+			if (txs[ts].word >= cfg.slots) {
+				fprintf(stderr, "txstream: word %u, frame has %u\n",
+					txs[ts].word, cfg.slots);
+				txs[ts].sent = 1;
+				rc = 1;
+			}
+
+		if (txf_words > cfg.slots) {
+			fprintf(stderr, "txframe: %u words, frame has %u\n",
+				txf_words, cfg.slots);
+			txf_sent = 1;
+			rc = 1;
+		}
 
 		if (save && !out)
 			perror(save);
@@ -293,6 +393,49 @@ int main(int argc, char **argv)
 			ssize_t n;
 			struct ssc_pcm_block *h = (struct ssc_pcm_block *)buf;
 
+			if (!txf_sent && now_s() >= t0 + txat) {
+				size_t len = (size_t)8 * fb * txrep, k;
+				unsigned char *tx = malloc(len);
+				ssize_t w;
+
+				for (k = 0; tx && k < (size_t)8 * txrep; k++)
+					memcpy(tx + k * fb, idle_frame, fb);
+				for (k = 0; tx && k < txrep; k++)
+					for (f = 0; f < txf_words; f++) {
+						tx[k * 8 * fb + 2 * f] = txf[f] >> 8;
+						tx[k * 8 * fb + 2 * f + 1] = txf[f];
+					}
+				w = tx ? write(fd, tx, len) : -1;
+				printf("txframe: at t=%.1f queued %zd of %zu bytes (%u x, then 7 idle)\n",
+				       now_s() - t0, w, len, txrep);
+				fflush(stdout);
+				free(tx);
+				txf_sent = 1;
+			}
+			for (ts = 0; ts < n_txs; ts++) {
+				struct txstream *t = &txs[ts];
+				size_t nf = (t->len + 1u) / 2u, k;
+				unsigned char *tx;
+				ssize_t w;
+
+				if (t->sent || now_s() < t0 + t->at)
+					continue;
+				tx = malloc(nf * fb);
+				for (k = 0; tx && k < nf; k++) {
+					memcpy(tx + k * fb, idle_frame, fb);
+					tx[k * fb + 2 * t->word] = t->b[2 * k];
+					tx[k * fb + 2 * t->word + 1] =
+						2 * k + 1 < t->len ?
+						t->b[2 * k + 1] : 0xff;
+				}
+				w = tx ? write(fd, tx, nf * fb) : -1;
+				printf("txstream %u: at t=%.1f queued %zd of %zu bytes (%u bytes in word %u)\n",
+				       ts, now_s() - t0, w, nf * fb, t->len,
+				       t->word);
+				fflush(stdout);
+				free(tx);
+				t->sent = 1;
+			}
 			if (stats_secs && now_s() >= tstat + stats_secs) {
 				char tag[32];
 

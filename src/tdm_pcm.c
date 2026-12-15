@@ -119,6 +119,18 @@ static uint tx_lead = 1;
 module_param(tx_lead, uint, 0644);
 MODULE_PARM_DESC(tx_lead, "frames written ahead of the bus at start (default 1)");
 
+static bool align_start;
+module_param(align_start, bool, 0644);
+MODULE_PARM_DESC(align_start, "start every channel on the same frame: find the channels an unsynchronised enable started one frame early and hold them back one word (default 0: off, as before)");
+
+static uint realign_us = 300;
+module_param(realign_us, uint, 0644);
+MODULE_PARM_DESC(realign_us, "with align_start: start the channels over, aligned, when no frame was read for this long or a loss was counted (us, 0: never; default 300: above the two-frame buffer, 250 us)");
+
+static bool align_trace;
+module_param(align_trace, bool, 0644);
+MODULE_PARM_DESC(align_trace, "with align_start: record every change of RX_STAT/TX_STAT until channel 0 is seen, in debugfs align_trace (diagnosis, default 0)");
+
 static bool tx_open_drain;
 module_param(tx_open_drain, bool, 0444);
 MODULE_PARM_DESC(tx_open_drain, "drive the data output open drain instead of push-pull (too slow for 1 Mbit/s on the 7362 SL)");
@@ -211,6 +223,15 @@ struct tdm_pcm {
 	u32 idle_runs;			/* runs that found no frame */
 	u32 hist[TDM_DRAIN_MAX + 1];	/* frames per run */
 	u32 tx_prime;			/* lead frames at start */
+	u32 align_rx, align_tx;		/* channels found a frame early */
+	u32 align_flags;		/* TDM_ALIGN_* */
+	struct tdm_align_rec {
+		u32 ns;			/* since the enable */
+		u32 rx, tx;		/* RX_STAT, TX_STAT */
+		u32 tag;		/* TDM_TR_* */
+	} align_tr[96];
+	unsigned int align_n;
+	u32 realigns;			/* runtime restarts (realign_us) */
 	u32 tx_full;			/* owed a frame, but no room */
 	u32 gaps_250, gaps_1ms;
 	u64 max_gap_ns;
@@ -573,11 +594,39 @@ static bool tdm_tx_fill(struct tdm_pcm *tp, unsigned int frames)
 /* ------------------------------------------------------------------ */
 /* Engine                                                             */
 /* ------------------------------------------------------------------ */
+static void tdm_align_start_locked(struct tdm_pcm *tp);
+
+/*
+ * A late read lets some channels' two-word buffers overflow while others
+ * do not, which puts them a frame apart for good (observed on the 7490,
+ * after one lost frame). With align_start, a gap of realign_us without a
+ * frame, or a counted loss, starts the channels over and aligns them
+ * again: a few frames are lost instead of the order of the words.
+ */
+static bool tdm_need_realign(struct tdm_pcm *tp, u64 now, u32 lost_before)
+{
+	if (!align_start || use_irq || !realign_us)
+		return false;
+	if (tp->lost != lost_before)
+		return true;
+	return tp->last_rx_ns &&
+	       now - tp->last_rx_ns > (u64)realign_us * NSEC_PER_USEC;
+}
+
+static void tdm_realign_locked(struct tdm_pcm *tp)
+{
+	tdm_wr(tp, TDM_CFG, tp->cfg);		/* interface off */
+	tdm_align_start_locked(tp);
+	tp->realigns++;
+	tp->last_rx_ns = 0;			/* loss check starts over */
+}
+
 static void tdm_service(struct tdm_pcm *tp, bool timer)
 {
 	unsigned long flags;
 	bool rx = false, tx = false;
 	unsigned int got = 0;
+	u32 lost_before;
 	u64 now, dt;
 
 	spin_lock_irqsave(&tp->engine_lock, flags);
@@ -588,8 +637,13 @@ static void tdm_service(struct tdm_pcm *tp, bool timer)
 	if (timer)
 		tp->polls++;
 	now = ktime_get_ns();
+	if (tdm_need_realign(tp, now, tp->lost))
+		tdm_realign_locked(tp);
+	lost_before = tp->lost;
 	rx = tdm_rx_drain(tp, now, &got);
 	tx = tdm_tx_fill(tp, got);
+	if (tp->lost != lost_before && tdm_need_realign(tp, now, lost_before))
+		tdm_realign_locked(tp);
 	dt = ktime_get_ns() - now;
 	if (dt > tp->max_run_ns)
 		tp->max_run_ns = dt;
@@ -711,6 +765,7 @@ static void tdm_reset_counters(struct tdm_pcm *tp)
 	tp->irqs[0] = tp->irqs[1] = 0;
 	tp->polls = 0;
 	tp->lost = 0;
+	tp->realigns = 0;
 	tp->loss_events = 0;
 	tp->last_loss = 0;
 	tp->last_loss_gap_ns = 0;
@@ -735,6 +790,148 @@ static void tdm_reset_counters(struct tdm_pcm *tp)
 	tp->block_fill = 0;
 }
 
+/*
+ * Start alignment (align_start). The block starts as soon as CFG and CH_EN
+ * are written, with no regard to FSC. If that lands inside a frame, the
+ * channels whose time slots are still to come take their first word from
+ * this frame, the others (channel 0 first) from the next; with two-word
+ * buffers the difference stays for the whole run, in both directions
+ * (observed on the 7490: the register channel's address word one frame
+ * off its value words in some starts). Channel 0 has the first time slot,
+ * so a channel that gets a receive word, or empties its transmit buffer,
+ * before channel 0 does was started a frame early: drop one receive word
+ * and queue one more idle word on it.
+ *
+ * The transmit side is timed: the extra word has to be in before that
+ * channel's time slot of the frame channel 0 has just begun (at least one
+ * 16-bit channel later), so this runs with interrupts off and polls the
+ * status registers back to back, for at most a few frames.
+ *
+ * The receive buffers must not overflow either: a channel whose two words
+ * are taken while its neighbours are still full keeps a word they drop,
+ * which puts it a frame off again (observed: the order of the register
+ * channel's words lost a frame after a gap of several frames between the
+ * enable and the first read). So the timers run before the enable, and
+ * this is called with engine_lock held; the engine drains within one
+ * timer period of the unlock.
+ */
+#define TDM_ALIGN_NS		(4 * TDM_FRAME_NS)
+#define TDM_ALIGN_RX_DONE	BIT(0)
+#define TDM_ALIGN_TX_DONE	BIT(1)
+#define TDM_ALIGN_RX_FIRST	BIT(2)	/* channel 0 had a word at once */
+#define TDM_ALIGN_TX_FIRST	BIT(3)	/* channel 0 empty at once */
+#define TDM_ALIGN_STALE		BIT(4)	/* old receive words dropped */
+
+enum {
+	TDM_TR_POLL, TDM_TR_EMPTY, TDM_TR_PRIMED, TDM_TR_ENABLED,
+	TDM_TR_TX_FIX, TDM_TR_RX_FIX
+};
+
+static void tdm_align_rec(struct tdm_pcm *tp, u64 t0, u32 rx, u32 tx,
+			  u32 tag)
+{
+	struct tdm_align_rec *r;
+
+	if (tp->align_n >= ARRAY_SIZE(tp->align_tr))
+		return;
+	r = &tp->align_tr[tp->align_n++];
+	r->ns = t0 ? ktime_get_ns() - t0 : 0;
+	r->rx = rx;
+	r->tx = tx;
+	r->tag = tag;
+}
+
+static void tdm_tx_word(struct tdm_pcm *tp, unsigned int ch, const u8 *f)
+{
+	tdm_wr(tp, TDM_CH_DATA(ch), (f[2 * ch] << 8) | f[2 * ch + 1]);
+}
+
+static void tdm_align_start_locked(struct tdm_pcm *tp)
+{
+	u32 mask = tp->ch_mask, rs, te, rx_prev, te_prev, done = 0;
+	u32 rs_raw, te_raw;
+	unsigned int ch, n;
+	u64 t0, end;
+
+	/* words left from an earlier run would look like an early start */
+	for (n = 0; n < 4 && (tdm_rd(tp, TDM_RX_STAT) & mask); n++) {
+		for (ch = 0; ch < tp->slots; ch++)
+			tdm_rd(tp, TDM_CH_DATA(ch));
+		done |= TDM_ALIGN_STALE;
+	}
+	tp->align_n = 0;
+	tdm_align_rec(tp, 0, tdm_rd(tp, TDM_RX_STAT), tdm_rd(tp, TDM_TX_STAT),
+		      TDM_TR_EMPTY);
+	/* one idle word in every channel's transmit buffer */
+	for (ch = 0; ch < tp->slots; ch++)
+		tdm_tx_word(tp, ch, tp->tx_idle);
+	tdm_align_rec(tp, 0, tdm_rd(tp, TDM_RX_STAT), tdm_rd(tp, TDM_TX_STAT),
+		      TDM_TR_PRIMED);
+	tp->align_rx = tp->align_tx = 0;
+
+	tdm_wr(tp, TDM_CFG, tp->cfg | TDM_CFG_ENABLE);
+	tdm_wr(tp, TDM_CH_EN, mask);
+	t0 = ktime_get_ns();
+	end = t0 + TDM_ALIGN_NS;
+	rs = tdm_rd(tp, TDM_RX_STAT);
+	te = tdm_rd(tp, TDM_TX_STAT);
+	tdm_align_rec(tp, t0, rs, te, TDM_TR_ENABLED);
+	rx_prev = rs & mask;
+	te_prev = te & mask;	/* empty bits */
+	rs_raw = rs;
+	te_raw = te;
+	if (rx_prev & BIT(0))
+		done |= TDM_ALIGN_RX_DONE | TDM_ALIGN_RX_FIRST;
+	if (te_prev & BIT(0))
+		done |= TDM_ALIGN_TX_DONE | TDM_ALIGN_TX_FIRST;
+	while ((done & (TDM_ALIGN_RX_DONE | TDM_ALIGN_TX_DONE)) !=
+	       (TDM_ALIGN_RX_DONE | TDM_ALIGN_TX_DONE) &&
+	       ktime_get_ns() < end) {
+		u32 r = tdm_rd(tp, TDM_RX_STAT), t = tdm_rd(tp, TDM_TX_STAT);
+
+		if (align_trace && (r != rs_raw || t != te_raw))
+			tdm_align_rec(tp, t0, r, t, TDM_TR_POLL);
+		rs_raw = r;
+		te_raw = t;
+		te = t & mask;
+		if (!(done & TDM_ALIGN_TX_DONE) && (te & BIT(0))) {
+			/* lowest channel first: its time slot comes first */
+			tp->align_tx = te_prev & ~BIT(0);
+			for (ch = 1; ch < tp->slots; ch++)
+				if (tp->align_tx & BIT(ch))
+					tdm_tx_word(tp, ch, tp->tx_idle);
+			done |= TDM_ALIGN_TX_DONE;
+			tdm_align_rec(tp, t0, tp->align_tx, te_prev,
+				      TDM_TR_TX_FIX);
+		}
+		te_prev = te;
+		rs = r & mask;
+		if (!(done & TDM_ALIGN_RX_DONE) && (rs & BIT(0))) {
+			tp->align_rx = rx_prev & ~BIT(0);
+			for (ch = 1; ch < tp->slots; ch++)
+				if (tp->align_rx & BIT(ch))
+					tdm_rd(tp, TDM_CH_DATA(ch));
+			done |= TDM_ALIGN_RX_DONE;
+			tdm_align_rec(tp, t0, tp->align_rx, rx_prev,
+				      TDM_TR_RX_FIX);
+		}
+		rx_prev = rs;
+	}
+	tp->align_flags = done;
+}
+
+static void tdm_align_report(struct tdm_pcm *tp)
+{
+	u32 done = tp->align_flags;
+
+	if ((done & (TDM_ALIGN_RX_DONE | TDM_ALIGN_TX_DONE)) !=
+	    (TDM_ALIGN_RX_DONE | TDM_ALIGN_TX_DONE))
+		dev_warn(tp->dev, "align: channel 0 not seen in %u us (flags 0x%x), started unaligned\n",
+			 (u32)(TDM_ALIGN_NS / NSEC_PER_USEC), done);
+	dev_info(tp->dev, "align: rx early 0x%04x, tx early 0x%04x, flags 0x%x\n",
+		 tp->align_rx, tp->align_tx, done);
+}
+
 static int tdm_engine_start(struct tdm_pcm *tp)
 {
 	unsigned long flags;
@@ -743,6 +940,27 @@ static int tdm_engine_start(struct tdm_pcm *tp)
 		return -ENOMEM;
 	tdm_reset_counters(tp);
 	tp->depth = rx_depth ?: (tp->cfg & TDM_CFG_DATA_BUF ? 1 : 2);
+
+	if (align_start && !use_irq) {
+		/* timers first: they idle until running, then drain at once */
+		tdm_start_timers(tp);
+		spin_lock_irqsave(&tp->engine_lock, flags);
+		tdm_align_start_locked(tp);
+		tp->running = true;
+		tp->tx_prime = min_t(uint, tx_lead, TDM_DRAIN_MAX);
+		tdm_tx_fill(tp, tp->tx_prime);
+		spin_unlock_irqrestore(&tp->engine_lock, flags);
+		tdm_align_report(tp);
+		dev_info(tp->dev,
+			 "running aligned: %u slots, %u timer(s) of %u/%u us, %u frames primed, CFG=0x%08x EN=0x%08x\n",
+			 tp->slots, tp->n_timers,
+			 (u32)ktime_to_us(tp->timer[0].period),
+			 tp->n_timers > 1 ?
+			 (u32)ktime_to_us(tp->timer[1].period) : 0,
+			 tp->tx_prime, tdm_rd(tp, TDM_CFG),
+			 tdm_rd(tp, TDM_CH_EN));
+		return 0;
+	}
 
 	tdm_wr(tp, TDM_CFG, tp->cfg | TDM_CFG_ENABLE);
 	tdm_wr(tp, TDM_CH_EN, tp->ch_mask);
@@ -1278,6 +1496,9 @@ static int tdm_dbg_stats_show(struct seq_file *m, void *v)
 		   div_u64(tp->max_gap_ns, NSEC_PER_USEC), tp->gaps_250,
 		   tp->gaps_1ms,
 		   div_u64(tp->max_run_ns, NSEC_PER_USEC));
+	seq_printf(m, "align %d rx_early 0x%04x tx_early 0x%04x flags 0x%x realigns %u\n",
+		   align_start, tp->align_rx, tp->align_tx, tp->align_flags,
+		   tp->realigns);
 	seq_printf(m, "tx_frames %llu tx_idle %llu tx_lead %u tx_full %u\n",
 		   tp->tx_frames, tp->tx_idle_frames, tp->tx_prime,
 		   tp->tx_full);
@@ -1323,6 +1544,28 @@ static int tdm_dbg_pins_show(struct seq_file *m, void *v)
 	return 0;
 }
 DEFINE_SHOW_ATTRIBUTE(tdm_dbg_pins);
+
+/* align_trace: the status registers through the last aligned start. */
+static int tdm_dbg_align_show(struct seq_file *m, void *v)
+{
+	static const char * const tags[] = {
+		"poll", "before", "primed", "enabled", "tx-fix", "rx-fix"
+	};
+	struct tdm_pcm *tp = m->private;
+	unsigned int i;
+
+	seq_printf(m, "flags 0x%x rx_early 0x%04x tx_early 0x%04x records %u\n",
+		   tp->align_flags, tp->align_rx, tp->align_tx, tp->align_n);
+	for (i = 0; i < tp->align_n; i++) {
+		const struct tdm_align_rec *r = &tp->align_tr[i];
+
+		seq_printf(m, "%7u ns  rx 0x%08x  tx 0x%08x  %s\n", r->ns,
+			   r->rx, r->tx,
+			   r->tag < ARRAY_SIZE(tags) ? tags[r->tag] : "?");
+	}
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(tdm_dbg_align);
 
 /*
  * peek: write a register offset, read its value. One register per read,
@@ -1623,6 +1866,8 @@ static int tdm_probe(struct platform_device *pdev)
 	tp->dbg = debugfs_create_dir("tdm-pcm", NULL);
 	debugfs_create_file("stats", 0400, tp->dbg, tp, &tdm_dbg_stats_fops);
 	debugfs_create_file("pins", 0400, tp->dbg, tp, &tdm_dbg_pins_fops);
+	debugfs_create_file("align_trace", 0400, tp->dbg, tp,
+			    &tdm_dbg_align_fops);
 	debugfs_create_file("peek", 0600, tp->dbg, tp, &tdm_dbg_peek_fops);
 	debugfs_create_file("scope", 0600, tp->dbg, tp, &tdm_dbg_scope_fops);
 	debugfs_create_file("bench", 0600, tp->dbg, tp, &tdm_dbg_bench_fops);
