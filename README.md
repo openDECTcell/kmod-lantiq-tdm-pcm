@@ -45,8 +45,9 @@ messages still reach the console.
 `poll_fast_us` (0; with `use_irq`, the other CPUs' timer period),
 `tx_lead` (1), `tx_open_drain` (0), `dcl_code` (0 = detect), `rx_depth`
 (0 = from the buffer mode), `align_start` (0; see below), `realign_us`
-(300), `align_trace` (0). The interrupt mode needs `pcm_cfg=0x4101`
-(one-frame buffer) and is not loss-free under NAND reads.
+(300), `align_trace` (0), `keep_running` (0; see below). The interrupt
+mode needs `pcm_cfg=0x4101` (one-frame buffer) and is not loss-free under
+NAND reads.
 
 ## Channel alignment at start (`align_start`)
 The block starts when CFG and CH_EN are written, with no regard to FSC.
@@ -77,6 +78,23 @@ hence 300). A restart can itself land a frame off (1 case); a check by
 content belongs to the user of the frames (openDECTcell's `-A`).
 **Transmit is not aligned**: `TX_STAT` reads 0xFFFFFFFF throughout on the
 VR9 and shows nothing; `tx_early` stays 0.
+
+## A bus that must not stop (`keep_running`)
+Closing the device normally stops the engine (step 0). With
+`keep_running=1` a running engine keeps running after the last close: it
+sends the idle frame (`TX_IDLE`) in every frame and drops what it
+receives. The next opener finds it at step 4 (`INFO.step`), with the
+geometry it had (`INFO.slots`, `STATS.block_bytes`), and can read, write
+and set the idle frame at once; blocks received while nobody had the
+device open are dropped at the open. Step 0 or unloading the module
+stops it. Off by default: the 7362 SL runs as before.
+
+For the FRITZ!Box 7490, whose FPGA takes the box's WLAN coprocessor (the
+WASP, booted by https://github.com/OKDaG/avm-wasp) down once the frames
+stop: booted again it runs at best with 2.4 GHz, never with 5 GHz, until
+the box reboots (*observed* 2026-12-16; openDECTcell
+`docs/models/7490-DECT-analysis.md` §5b). The engine's timers keep
+running with it (`poll_us`).
 
 ## debugfs (`/sys/kernel/debug/tdm-pcm/`)
 `stats`, `pins` (pin registers, PMU gate), `peek` (one register),

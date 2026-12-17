@@ -131,6 +131,20 @@ static bool align_trace;
 module_param(align_trace, bool, 0644);
 MODULE_PARM_DESC(align_trace, "with align_start: record every change of RX_STAT/TX_STAT until channel 0 is seen, in debugfs align_trace (diagnosis, default 0)");
 
+/*
+ * A peer that must never see the bus stop once it runs: the FRITZ!Box
+ * 7490's FPGA, configured and initialised over the bus, takes the box's
+ * WLAN coprocessor down when the frames stop (observed 2026-12-16,
+ * openDECTcell docs/models/7490-DECT-analysis.md §5b). With keep_running,
+ * closing the device leaves a running engine as it is, sending the idle
+ * frame (SSC_PCM_IOC_TX_IDLE) for as long as nobody writes; the next
+ * opener finds it at step 4 (SSC_PCM_IOC_INFO) and may take it over or
+ * stop it (step 0). Unloading the module stops it.
+ */
+static bool keep_running;
+module_param(keep_running, bool, 0644);
+MODULE_PARM_DESC(keep_running, "leave a running engine running, with the idle frame, when the device is closed; step 0 or unloading the module stops it (default 0: closing stops it)");
+
 static bool tx_open_drain;
 module_param(tx_open_drain, bool, 0444);
 MODULE_PARM_DESC(tx_open_drain, "drive the data output open drain instead of push-pull (too slow for 1 Mbit/s on the 7362 SL)");
@@ -1404,6 +1418,14 @@ static int tdm_open(struct inode *inode, struct file *file)
 	} else {
 		tp->opened = true;
 		file->private_data = tp;
+		/* a kept engine: what it received meanwhile is stale */
+		if (tp->running) {
+			unsigned long flags;
+
+			spin_lock_irqsave(&tp->ring_lock, flags);
+			tp->tail = tp->head;
+			spin_unlock_irqrestore(&tp->ring_lock, flags);
+		}
 	}
 	mutex_unlock(&tp->lock);
 	return ret;
@@ -1414,7 +1436,10 @@ static int tdm_release(struct inode *inode, struct file *file)
 	struct tdm_pcm *tp = file->private_data;
 
 	mutex_lock(&tp->lock);
-	tdm_teardown(tp);
+	if (keep_running && tp->step == SSC_PCM_STEP_DMA && tp->running)
+		dev_info(tp->dev, "closed: the engine keeps running, idle frame out\n");
+	else
+		tdm_teardown(tp);
 	tp->opened = false;
 	mutex_unlock(&tp->lock);
 	return 0;
